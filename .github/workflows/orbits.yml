@@ -1,0 +1,51 @@
+# Copies public satellite orbit data from CelesTrak every 4 hours so UFORADAR's servers can read it.
+# (Cloudflare's network can't connect to CelesTrak, and CelesTrak allows each address one download per 2 hours.)
+# The files are force-pushed as ONE commit on the "orbits" branch each time, so the repository never grows.
+# The site reads: https://raw.githubusercontent.com/<owner>/<repo>/orbits/{stations,starlink}.txt and updated.txt
+name: Refresh satellite orbits
+
+on:
+  schedule:
+    - cron: "17 */4 * * *"   # every 4 hours, at 17 minutes past (UTC)
+  workflow_dispatch:          # "Run workflow" button for a manual refresh
+
+permissions:
+  contents: write             # needed to push the "orbits" branch; nothing else
+
+concurrency:
+  group: orbits
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download from CelesTrak
+        run: |
+          set -euo pipefail
+          mkdir out && cd out
+          ua="UFORADAR orbit mirror (https://github.com/${GITHUB_REPOSITORY})"
+          get() { curl -fsSL --retry 3 --retry-delay 30 --max-time 120 -A "$ua" "$2" -o "$1.tmp"; }
+          get stations "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle"
+          get starlink "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle" \
+            || get starlink "https://celestrak.org/NORAD/elements/supplemental/sup-gp.php?FILE=starlink&FORMAT=tle"
+          # Only publish real orbit data (a refusal comes back as a plain sentence).
+          s=$(grep -c '^1 ' stations.tmp || true); k=$(grep -c '^1 ' starlink.tmp || true)
+          echo "stations: $s satellites, starlink: $k satellites"
+          [ "$s" -ge 10 ] && [ "$k" -ge 3000 ]
+          grep -q '^ISS (ZARYA)' stations.tmp
+          mv stations.tmp stations.txt
+          mv starlink.tmp starlink.txt
+          date -u +%Y-%m-%dT%H:%M:%SZ > updated.txt
+
+      - name: Publish (one commit, replaced every time)
+        run: |
+          set -euo pipefail
+          cd out
+          git init -q -b orbits
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stations.txt starlink.txt updated.txt
+          git commit -qm "Orbits $(cat updated.txt)"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" orbits
